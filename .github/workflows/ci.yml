@@ -1,0 +1,59 @@
+# Phase 1 unit-test CI.
+# TEST_DATABASE_URL and COMMITMENTOPS_STORAGE_INTEGRATION stay unset, so
+# PostgreSQL and Supabase Storage integration tests skip. This workflow
+# does not read secrets, deploy, or apply migrations.
+
+name: CI
+
+on:
+  push:
+    branches:
+      - "**"
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.head.repo.full_name || github.repository }}-${{ github.head_ref || github.ref_name }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: pytest
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+
+      - name: Install project and test dependencies
+        run: python -m pip install --upgrade pip && python -m pip install -e ".[dev]"
+
+      - name: Refuse database and storage credentials
+        run: |
+          if [ -n "${DATABASE_URL:-}" ] || [ -n "${MIGRATION_DATABASE_URL:-}" ] || [ -n "${TEST_DATABASE_URL:-}" ]; then
+            echo "CI refuses to run with a database URL set."
+            exit 1
+          fi
+          if [ "${COMMITMENTOPS_STORAGE_INTEGRATION:-}" = "1" ]; then
+            echo "CI refuses to run the Supabase Storage integration."
+            exit 1
+          fi
+          if [ -e .env ]; then
+            echo "CI refuses to run when a .env file is present."
+            exit 1
+          fi
+
+      # No path argument: pyproject testpaths is tests/, so root scripts are not collected.
+      - name: Run pytest
+        run: python -m pytest --verbose -rs
