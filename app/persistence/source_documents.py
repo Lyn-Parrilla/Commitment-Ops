@@ -8,6 +8,7 @@ from uuid import UUID
 
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import Session
 
 from app.domain.discovery import DocumentProcessingStatus, DocumentType
 from app.domain.document_text import ExtractedPage
@@ -48,6 +49,12 @@ class StoredSourceDocument:
 class SourceDocumentRepository:
     def __init__(self, session_factory: SessionFactory) -> None:
         self._session_factory = session_factory
+
+    @property
+    def session_factory(self) -> SessionFactory:
+        """Factory shared by an intake unit of work. Callers do not open it here."""
+
+        return self._session_factory
 
     def find_duplicate(
         self,
@@ -149,12 +156,20 @@ class SourceDocumentRepository:
         user_id: UUID,
         actor_reference: str | None,
         event: str,
+        session: Session | None = None,
     ) -> None:
+        """Save one source document.
+
+        Without ``session``, this commits its own tenant transaction. With
+        ``session``, the caller owns the transaction.
+        """
+
         self._write(
             document,
             user_id=user_id,
             actor_reference=actor_reference,
             event=event,
+            session=session,
         )
 
     def _write(
@@ -164,68 +179,81 @@ class SourceDocumentRepository:
         user_id: UUID,
         actor_reference: str | None,
         event: str,
+        session: Session | None = None,
     ) -> None:
         if document.failure_code is not None and document.failure_code not in _FAILURE_CODES:
             raise PersistenceError("source document failure code is not valid")
         try:
-            with tenant_session(
-                self._session_factory,
-                write=True,
-                user_id=user_id,
-                organization_id=document.organization_id,
-            ) as session:
-                record = session.get(SourceDocumentRecord, document.id)
-                if record is None:
-                    record = SourceDocumentRecord(
-                        id=document.id,
-                        organization_id=document.organization_id,
-                        workflow_id=document.workflow_id,
-                        uploaded_by_user_id=document.uploaded_by_user_id,
-                        uploaded_at=document.uploaded_at,
-                    )
-                    session.add(record)
-                elif (
-                    record.organization_id != document.organization_id
-                    or record.workflow_id != document.workflow_id
-                    or record.checksum_sha256 != document.checksum_sha256
-                    or record.storage_key != document.storage_key
-                ):
-                    raise PersistenceError(
-                        "source document cannot change organization or storage identity"
-                    )
-                record.filename = document.filename
-                record.media_type = document.media_type
-                record.byte_size = document.byte_size
-                record.checksum_sha256 = document.checksum_sha256
-                record.document_type = document.document_type.value
-                record.storage_key = document.storage_key
-                record.processing_status = document.processing_status.value
-                record.failure_code = document.failure_code
-                record.text_truncated = document.text_truncated
-                record.extracted_pages = [
-                    {"page": page.page, "text": page.text} for page in document.pages
-                ]
-                session.add(
-                    AuditEventRecord(
-                        occurred_at=datetime.now(UTC),
-                        entity_type="workflow",
-                        entity_id=document.workflow_id,
-                        event_type=event,
-                        before_state=None,
-                        after_state={
-                            "document_id": str(document.id),
-                            "status": document.processing_status.value,
-                            "filename": document.filename,
-                            "failure_code": document.failure_code,
-                        },
-                        actor_reference=actor_reference,
-                        correlation_id=None,
-                    )
-                )
+            if session is None:
+                with tenant_session(
+                    self._session_factory,
+                    write=True,
+                    user_id=user_id,
+                    organization_id=document.organization_id,
+                ) as owned:
+                    self._apply(owned, document, actor_reference, event)
+            else:
+                self._apply(session, document, actor_reference, event)
         except PersistenceError:
             raise
         except SQLAlchemyError as exc:
             raise_persistence_failure("source document persistence failed", exc)
+
+    def _apply(
+        self,
+        session: Session,
+        document: StoredSourceDocument,
+        actor_reference: str | None,
+        event: str,
+    ) -> None:
+        record = session.get(SourceDocumentRecord, document.id)
+        if record is None:
+            record = SourceDocumentRecord(
+                id=document.id,
+                organization_id=document.organization_id,
+                workflow_id=document.workflow_id,
+                uploaded_by_user_id=document.uploaded_by_user_id,
+                uploaded_at=document.uploaded_at,
+            )
+            session.add(record)
+        elif (
+            record.organization_id != document.organization_id
+            or record.workflow_id != document.workflow_id
+            or record.checksum_sha256 != document.checksum_sha256
+            or record.storage_key != document.storage_key
+        ):
+            raise PersistenceError(
+                "source document cannot change organization or storage identity"
+            )
+        record.filename = document.filename
+        record.media_type = document.media_type
+        record.byte_size = document.byte_size
+        record.checksum_sha256 = document.checksum_sha256
+        record.document_type = document.document_type.value
+        record.storage_key = document.storage_key
+        record.processing_status = document.processing_status.value
+        record.failure_code = document.failure_code
+        record.text_truncated = document.text_truncated
+        record.extracted_pages = [
+            {"page": page.page, "text": page.text} for page in document.pages
+        ]
+        session.add(
+            AuditEventRecord(
+                occurred_at=datetime.now(UTC),
+                entity_type="workflow",
+                entity_id=document.workflow_id,
+                event_type=event,
+                before_state=None,
+                after_state={
+                    "document_id": str(document.id),
+                    "status": document.processing_status.value,
+                    "filename": document.filename,
+                    "failure_code": document.failure_code,
+                },
+                actor_reference=actor_reference,
+                correlation_id=None,
+            )
+        )
 
 
 def _stored(record: SourceDocumentRecord) -> StoredSourceDocument:

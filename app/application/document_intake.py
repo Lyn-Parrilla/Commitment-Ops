@@ -2,13 +2,23 @@
 
 AI candidates stay non-authoritative. Approval is the only path that adds a
 requirement to the workflow, and the reviewer is the authenticated principal.
+
+Intake writes that must succeed or fail together use one tenant transaction
+owned by this service. Object storage and the language model run before that
+transaction opens. A caller-supplied session is never nested inside another
+independent commit.
 """
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from uuid import UUID, uuid4
+
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import Session
 
 from app.application.discovery import (
     CandidateReviewAction,
@@ -22,6 +32,7 @@ from app.application.exceptions import (
 from app.application.document_interpretation import (
     DocumentInterpretationError,
     DocumentInterpreter,
+    InterpretedCandidate,
 )
 from app.domain.discovery import (
     DocumentProcessingStatus,
@@ -41,9 +52,11 @@ from app.domain.evidence_files import (
 )
 from app.domain.exceptions import DomainValidationError, InvalidTransitionError
 from app.domain.models import Person, Requirement
+from app.persistence.database import raise_persistence_failure
 from app.persistence.exceptions import PersistenceError
 from app.persistence.object_storage import ObjectStorage
 from app.persistence.repository import WorkflowRepository
+from app.persistence.rls import tenant_session
 from app.persistence.source_documents import (
     SourceDocumentRepository,
     StoredSourceDocument,
@@ -214,6 +227,7 @@ class DocumentIntakeService:
                 for candidate in self._discovery.list_candidates()
                 if candidate.source_document.id == document.id
             }
+            pending: list[tuple[InterpretedCandidate, str]] = []
             for draft in drafts:
                 identity = (draft.title, draft.provenance, draft.location.page)
                 if identity in existing:
@@ -223,35 +237,40 @@ class DocumentIntakeService:
                     reason = f"Uncertain. {reason}"
                 if extracted.truncated or prompt_truncated:
                     reason = f"{reason} Source text was truncated."
-                self._discovery.discover_candidate(
-                    source_document=_source(
-                        _replace(
-                            document,
-                            status=DocumentProcessingStatus.PROCESSED,
-                        )
-                    ),
-                    provenance=draft.provenance,
-                    title=draft.title,
-                    description=draft.description,
-                    due_date=draft.due_date,
-                    target=draft.target,
-                    evidence_expectation=draft.evidence_expectation,
-                    classification=draft.classification,
-                    source_location=draft.location,
-                    discovery_reason=reason[:500],
-                    confidence=draft.confidence,
-                )
+                pending.append((draft, reason[:500]))
                 existing.add(identity)
-            finished = source
-            finished.mark_processed()
-            document = _replace(
-                document,
-                status=finished.processing_status,
-                failure_code=None,
-                pages=extracted.pages,
-                text_truncated=extracted.truncated or prompt_truncated,
+            candidate_source = _source(
+                _replace(
+                    document,
+                    status=DocumentProcessingStatus.PROCESSED,
+                )
             )
-            self._save(document, "source_document_processed")
+            with self._unit_of_work() as session:
+                for draft, reason in pending:
+                    self._discovery.discover_candidate(
+                        source_document=candidate_source,
+                        provenance=draft.provenance,
+                        title=draft.title,
+                        description=draft.description,
+                        due_date=draft.due_date,
+                        target=draft.target,
+                        evidence_expectation=draft.evidence_expectation,
+                        classification=draft.classification,
+                        source_location=draft.location,
+                        discovery_reason=reason,
+                        confidence=draft.confidence,
+                        session=session,
+                    )
+                finished = source
+                finished.mark_processed()
+                document = _replace(
+                    document,
+                    status=finished.processing_status,
+                    failure_code=None,
+                    pages=extracted.pages,
+                    text_truncated=extracted.truncated or prompt_truncated,
+                )
+                self._save(document, "source_document_processed", session=session)
             return document
         except DocumentInterpretationError as exc:
             return self._fail(document, source, exc.code)
@@ -288,6 +307,7 @@ class DocumentIntakeService:
         reason: str | None = None,
     ):
         self._require_candidate(workflow_id, document_id, candidate_id)
+        workflow = None
         if action == CandidateReviewAction.APPROVE:
             workflow = self._require_workflow(workflow_id)
             if workflow.status in {
@@ -297,25 +317,29 @@ class DocumentIntakeService:
                 raise InvalidTransitionError(
                     "cannot add requirements to a closed workflow"
                 )
-        reviewed = self._discovery.review_candidate(
-            candidate_id,
-            action,
-            note=note,
-            reason=reason,
-        )
-        if reviewed.requirement is not None:
-            workflow = self._require_workflow(workflow_id)
-            workflow.add_requirement(reviewed.requirement)
-            self._workflows.save(
-                workflow,
-                user_id=self._user_id,
-                organization_id=self._organization_id,
-                actor_reference=self._actor_reference,
+        document = self.get_document(workflow_id, document_id)
+        with self._unit_of_work() as session:
+            reviewed = self._discovery.review_candidate(
+                candidate_id,
+                action,
+                note=note,
+                reason=reason,
+                session=session,
             )
-        self._save(
-            self.get_document(workflow_id, document_id),
-            "source_document_reviewed",
-        )
+            if reviewed.requirement is not None:
+                if workflow is None:
+                    raise InvalidTransitionError(
+                        "cannot add requirements to a closed workflow"
+                    )
+                workflow.add_requirement(reviewed.requirement)
+                self._workflows.save(
+                    workflow,
+                    user_id=self._user_id,
+                    organization_id=self._organization_id,
+                    actor_reference=self._actor_reference,
+                    session=session,
+                )
+            self._save(document, "source_document_reviewed", session=session)
         return reviewed.candidate
 
     def add_missing_requirement(
@@ -399,13 +423,42 @@ class DocumentIntakeService:
             raise WorkflowNotFoundError(workflow_id)
         return workflow
 
-    def _save(self, document: StoredSourceDocument, event: str) -> None:
+    def _save(
+        self,
+        document: StoredSourceDocument,
+        event: str,
+        *,
+        session: Session | None = None,
+    ) -> None:
         self._documents.save(
             document,
             user_id=self._user_id,
             actor_reference=self._actor_reference,
             event=event,
+            session=session,
         )
+
+    @contextmanager
+    def _unit_of_work(self) -> Iterator[Session]:
+        """One organization-scoped write transaction for related intake rows.
+
+        Reads that decide what to write happen before this opens. Storage and
+        model calls stay outside it. Nested repository saves must receive the
+        yielded session so they do not commit on their own.
+        """
+
+        try:
+            with tenant_session(
+                self._documents.session_factory,
+                write=True,
+                user_id=self._user_id,
+                organization_id=self._organization_id,
+            ) as session:
+                yield session
+        except PersistenceError:
+            raise
+        except SQLAlchemyError as exc:
+            raise_persistence_failure("intake persistence failed", exc)
 
 
 def _source(document: StoredSourceDocument) -> SourceDocument:

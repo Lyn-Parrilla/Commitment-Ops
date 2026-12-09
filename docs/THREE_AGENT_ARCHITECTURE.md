@@ -96,6 +96,13 @@ A requirement records how it was introduced: `organization_template`, `document_
 
 A workflow save and its audit event commit in one transaction. API actor references are the verified JWT subject. Audit history is append-only through the repository. It records persistence activity. It is not a tamper-proof security log and it is not evidence of regulatory compliance.
 
+Document intake uses one additional unit of work when several records must agree. `DocumentIntakeService` opens that tenant transaction. Repositories write into the provided session and do not commit it themselves.
+
+- Processing reads the file and calls the language model first. It then commits every new candidate and the processed document status together. A failure rolls that set back. The document is not left processed with only some of its candidates. The model call is not held inside the database transaction. Duplicate detection still skips a candidate the document already has, including on a retry after a failed attempt.
+- Approval commits the human decision, its learning signal, the new workflow requirement, that requirement's audit events, and the source-document review event together. If any of those writes fail, the candidate stays unapproved and the workflow gains no requirement. The reviewer is still the verified JWT subject. The model cannot approve a candidate.
+
+A human-added requirement that discovery missed is still saved, then its learning signal is saved. Those two writes are separate.
+
 Discovery decisions and learning signals are separate rows. A later save cannot rewrite them. Assistance proposals likewise keep the proposal, decision, execution, and outcome as separate facts.
 
 ### What stays outside the model
