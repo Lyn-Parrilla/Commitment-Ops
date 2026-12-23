@@ -262,6 +262,11 @@ class EvidenceRecord(Base):
             name="ck_evidence_submitter_identity",
         ),
         Index("ix_evidence_requirement", "requirement_id"),
+        UniqueConstraint(
+            "id",
+            "requirement_id",
+            name="uq_evidence_id_requirement_id",
+        ),
     )
 
     id: Mapped[UUID] = mapped_column(Uuid, primary_key=True)
@@ -318,6 +323,11 @@ class EvidenceFileRecord(Base):
     __table_args__ = (
         UniqueConstraint("evidence_id", name="uq_evidence_files_evidence_id"),
         UniqueConstraint("storage_key", name="uq_evidence_files_storage_key"),
+        UniqueConstraint(
+            "id",
+            "evidence_id",
+            name="uq_evidence_files_id_evidence_id",
+        ),
         CheckConstraint(
             "byte_size >= 1 AND byte_size <= 10485760",
             name="ck_evidence_files_byte_size",
@@ -915,6 +925,38 @@ class EvidenceAssessmentRecord(Base):
             name="fk_evidence_assessments_evidence_id",
             ondelete="RESTRICT",
         ),
+        ForeignKeyConstraint(
+            ["requirement_id", "workflow_id"],
+            ["requirements.id", "requirements.workflow_id"],
+            name="fk_evidence_assessments_requirement_workflow",
+            ondelete="RESTRICT",
+        ),
+        ForeignKeyConstraint(
+            ["workflow_id", "organization_id"],
+            ["workflows.id", "workflows.organization_id"],
+            name="fk_evidence_assessments_workflow_organization",
+            ondelete="RESTRICT",
+        ),
+        ForeignKeyConstraint(
+            ["evidence_id", "requirement_id"],
+            ["evidence.id", "evidence.requirement_id"],
+            name="fk_evidence_assessments_evidence_requirement",
+            ondelete="RESTRICT",
+        ),
+        ForeignKeyConstraint(
+            ["evidence_file_id", "evidence_id"],
+            ["evidence_files.id", "evidence_files.evidence_id"],
+            name="fk_evidence_assessments_file_evidence",
+            ondelete="RESTRICT",
+        ),
+        UniqueConstraint(
+            "id",
+            "evidence_id",
+            "requirement_id",
+            "workflow_id",
+            "organization_id",
+            name="uq_evidence_assessments_relationship",
+        ),
         Index("ix_evidence_assessments_organization", "organization_id"),
         Index("ix_evidence_assessments_evidence", "evidence_id"),
         Index(
@@ -993,6 +1035,42 @@ class EvidenceReviewDecisionRecord(Base):
             ["assessment_id"],
             ["evidence_assessments.id"],
             name="fk_evidence_review_decisions_assessment_id",
+            ondelete="RESTRICT",
+        ),
+        ForeignKeyConstraint(
+            [
+                "assessment_id",
+                "evidence_id",
+                "requirement_id",
+                "workflow_id",
+                "organization_id",
+            ],
+            [
+                "evidence_assessments.id",
+                "evidence_assessments.evidence_id",
+                "evidence_assessments.requirement_id",
+                "evidence_assessments.workflow_id",
+                "evidence_assessments.organization_id",
+            ],
+            name="fk_evidence_review_decisions_assessment_relationship",
+            ondelete="RESTRICT",
+        ),
+        ForeignKeyConstraint(
+            ["evidence_id", "requirement_id"],
+            ["evidence.id", "evidence.requirement_id"],
+            name="fk_evidence_review_decisions_evidence_requirement",
+            ondelete="RESTRICT",
+        ),
+        ForeignKeyConstraint(
+            ["requirement_id", "workflow_id"],
+            ["requirements.id", "requirements.workflow_id"],
+            name="fk_evidence_review_decisions_requirement_workflow",
+            ondelete="RESTRICT",
+        ),
+        ForeignKeyConstraint(
+            ["workflow_id", "organization_id"],
+            ["workflows.id", "workflows.organization_id"],
+            name="fk_evidence_review_decisions_workflow_organization",
             ondelete="RESTRICT",
         ),
         Index("ix_evidence_review_decisions_organization", "organization_id"),
