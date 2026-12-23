@@ -207,7 +207,7 @@ def test_exhausted_and_cancelled_links_do_not_keep_a_file(
     assert len(api_client.evidence_storage._objects) == 1
 
 
-def test_member_download_is_refused_until_a_file_is_scanned(
+def test_member_download_returns_an_unscanned_attachment(
     api_client: TestClient,
     token_factory,
 ) -> None:
@@ -234,10 +234,12 @@ def test_member_download_is_refused_until_a_file_is_scanned(
         },
     )
 
-    assert owner.status_code == 409
-    assert owner.json()["error"]["message"] == "This file is not available for download."
-    assert b"%PDF" not in owner.content
-    assert "storage_key" not in owner.text
+    assert owner.status_code == 200
+    assert owner.content.startswith(b"%PDF")
+    assert owner.headers["content-type"].startswith("application/octet-stream")
+    assert owner.headers["content-disposition"].startswith("attachment;")
+    assert owner.headers["x-content-type-options"] == "nosniff"
+    assert "storage_key" not in owner.headers.get("content-disposition", "")
     assert public_download.status_code == 401
     assert foreign.status_code == 404
     assert token not in owner.text

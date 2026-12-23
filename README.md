@@ -14,7 +14,7 @@ CommitmentOps is organized as three agents. Implemented behavior, partial founda
 | --- | --- | --- |
 | 1 | Document Intelligence | Implemented for PDF and DOCX: document intake, bounded extraction, structured interpretation, candidate discovery, completeness assessment, and human approval |
 | 2 | Behavioral Intelligence | Partial foundation: deterministic overdue and blocked assistance proposals, human decisions, execution, and outcome measurement. Predictive behavioral AI is not implemented |
-| 3 | Deliverable Verification | Receive submitted evidence and store files privately; AI verification and acceptance are not yet implemented. |
+| 3 | Deliverable Verification | Evidence Intelligence: authorized staff and the agent can retrieve private evidence, the agent records a grounded recommendation, and staff make the final decision. A recommendation does not complete the deliverable. |
 
 The HTTP foundation is in place: a **deterministic accountability domain**, durable SQL persistence for workflows, discovery, and assistance, verified JWT authentication, organization isolation with PostgreSQL row-level security, and a versioned API. A same-origin browser interface lists and creates workflows and can upload, read, and review source documents for the signed-in organization.
 
@@ -47,6 +47,8 @@ app/                 FastAPI application
   application/       Use cases orchestrating domain and persistence
     document_intake.py
     document_interpretation.py
+    evidence_assessment.py
+    evidence_review.py
     assistance.py
   config.py          Environment-backed settings
   domain/            Deterministic accountability model (no HTTP)
@@ -419,15 +421,48 @@ treating individual behavior as the explanation for systemic process problems.
 Recommendations must remain evidence-based, reviewable, and subordinate to
 human judgment.
 
-## Agent 3 — Deliverable Verification
+## Agent 3 — Evidence Intelligence
 
 Evidence can be recorded against a requirement, including through a submission
 link. Submitted files go to private S3-compatible object storage. The
 application generates the key and does not return an object URL or use
 `SUPABASE_SERVICE_ROLE_KEY` as the storage credential. Source-document keys
 and evidence keys are different, so storage cleanup does not treat a source
-document as evidence. AI evidence verification is not implemented. A submitted
-file does not complete the requirement.
+document as evidence.
+
+An authenticated member of the organization can download the file from the
+requirement. The response is an attachment with `X-Content-Type-Options:
+nosniff`. The browser never receives the storage key, a credential, or a
+public object URL. Files remain `unscanned`. Download does not mean the file
+is malware-free. Malware scanning is not implemented.
+
+A member can start an evidence assessment. The agent reads the file through
+that same authorized path, extracts text from PDF, DOCX, or CSV when the
+existing reader can do so, and compares the text with the approved requirement
+the evidence was submitted for. Each finding is `met`, `partially_met`,
+`not_met`, `insufficient_information`, or `not_assessable`. An excerpt is kept
+only when it appears in the extracted text. The application derives the
+recommendation (`accept`, `partially_accept`, `reject`, or
+`needs_human_review`) from those findings. Confidence is the assessor's stated
+certainty that a finding matches the cited evidence. It is not proof and it is
+not a staff decision.
+
+Staff accept, reject with a reason, or override with an explanation only after
+a completed assessment. A pending assessment holds a 120-second lease. An
+expired or failed assessment can be retried, and the earlier attempt stays in
+the history. If the assessment failed, staff can still download the evidence
+and record a separate manual decision with an explanation. The reviewer is the
+verified JWT subject. The original recommendation stays on the assessment.
+Accepting evidence does not complete the requirement. Requirement completion
+remains a separate staff action.
+
+Images and spreadsheets are stored and downloadable, but the current extractor
+cannot read them, so those assessments fail safely as `not_assessable`.
+The standard tests use a scripted assessor. They do not call a live model.
+
+```bash
+pytest tests/domain/test_evidence_review.py tests/api/test_evidence_review_api.py tests/api/test_evidence_uploads.py
+```
 
 ## Reporting and approval architecture (planned)
 
@@ -644,8 +679,8 @@ protected API requests.
 | `SUPABASE_URL` | Supabase project URL returned to the browser for Auth |
 | `SUPABASE_ANON_KEY` | Publishable Supabase key returned to the browser |
 | `SUPABASE_SERVICE_ROLE_KEY` | Server-only Supabase key; never expose to clients or the interface |
-| `LLM_API_KEY` | Provider credential for structured document interpretation. Empty disables the model and document processing fails with `interpretation_unavailable` |
-| `LLM_API_BASE_URL` | OpenAI-compatible API origin. Required together with `LLM_API_KEY` |
+| `LLM_API_KEY` | Provider credential for document interpretation and evidence assessment. Empty disables the model. Document processing fails with `interpretation_unavailable`. Evidence assessment fails with `assessment_unavailable` |
+| `LLM_API_BASE_URL` | OpenAI-compatible API origin. Required together with `LLM_API_KEY`. Evidence assessment sends extracted evidence only to an `https` origin, or to `http` on localhost |
 | `LLM_MODEL` | Chat model name. Defaults to `gpt-4o-mini`. This is not a Claude integration |
 
 ## Deployment
@@ -708,7 +743,7 @@ Role-based or administrative authorization, membership-management endpoints,
 a theme editor, embedding or custom domains, live Supabase role provisioning,
 production Supabase provisioning, CSV ingestion, a general PDF library,
 embeddings, recognition engines, RAG, model training or retraining, predictive
-behavioral analysis, AI evidence verification, scheduled reports, email
+behavioral analysis, malware scanning, autonomous evidence acceptance, scheduled reports, email
 delivery, and multiple-approver workflows. Document Intelligence, Behavioral
 Intelligence, and Deliverable Verification keep separate records. See
 [docs/THREE_AGENT_ARCHITECTURE.md](docs/THREE_AGENT_ARCHITECTURE.md).

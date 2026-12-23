@@ -969,9 +969,10 @@ function requirementCard(workflow, requirement) {
     recordedEvidence.length
       ? el("div", { class: "evidence-list" }, [
           el("p", { class: "fact-label", text: "Evidence" }),
-          ...recordedEvidence.map((item) => el("div", {}, [
+          ...recordedEvidence.map((item) => el("div", { class: "evidence-item" }, [
             el("p", { text: evidenceSummary(item) }),
             evidenceFileNote(workflow, requirement, item),
+            evidenceReviewPanel(workflow, requirement, item),
           ])),
         ])
       : el("p", { text: "No evidence recorded." }),
@@ -1230,12 +1231,6 @@ function evidenceFileNote(workflow, requirement, item) {
     class: "muted",
     text: `${file.original_filename} · ${kilobytes} KB.`,
   });
-  if (file.scan_status !== "clean") {
-    return el("div", {}, [
-      note,
-      el("p", { class: "muted", text: "Not scanned. Download is unavailable." }),
-    ]);
-  }
   const button = el("button", {
     class: "button-secondary",
     type: "button",
@@ -1243,15 +1238,227 @@ function evidenceFileNote(workflow, requirement, item) {
   });
   button.addEventListener("click", async () => {
     try {
-      await api(
-        `/api/v1/workflows/${workflow.id}/requirements/${requirement.id}/evidence/${item.id}/file`,
-      );
-      note.textContent = "This file is not available for download.";
+      await downloadEvidence(workflow, requirement, item, file.original_filename);
     } catch (error) {
       note.textContent = error.message || "This file is not available for download.";
     }
   });
-  return el("div", {}, [note, button]);
+  return el("div", {}, [
+    note,
+    el("p", { class: "muted", text: "Not scanned. This file has not been checked for malware." }),
+    button,
+  ]);
+}
+
+async function downloadEvidence(workflow, requirement, item, filename) {
+  const session = await ensureSession();
+  if (!session) {
+    const expired = new Error("expired");
+    expired.status = 401;
+    throw expired;
+  }
+  const response = await fetch(
+    `/api/v1/workflows/${workflow.id}/requirements/${requirement.id}/evidence/${item.id}/file`,
+    {
+      headers: {
+        Authorization: `Bearer ${session.accessToken}`,
+        "X-Organization-ID": activeOrganization.id,
+      },
+    },
+  );
+  if (!response.ok) {
+    const payload = await response.json().catch(() => ({}));
+    throw new Error(messageFrom(payload, response.status));
+  }
+  const blob = await response.blob();
+  const url = URL.createObjectURL(blob);
+  const link = el("a", { href: url, download: filename || "evidence" });
+  link.click();
+  URL.revokeObjectURL(url);
+}
+
+function evidenceReviewPanel(workflow, requirement, item) {
+  const panel = el("div", { class: "evidence-review" }, [
+    el("p", { class: "muted", text: "Loading evidence review." }),
+  ]);
+  loadEvidenceReview(workflow, requirement, item, panel);
+  return panel;
+}
+
+async function loadEvidenceReview(workflow, requirement, item, panel) {
+  try {
+    const history = await api(
+      `/api/v1/workflows/${workflow.id}/requirements/${requirement.id}/evidence-review`,
+      { organization: activeOrganization.id },
+    );
+    renderEvidenceReview(workflow, requirement, item, panel, history);
+  } catch (error) {
+    panel.replaceChildren(el("p", { class: "muted", text: error.message }));
+  }
+}
+
+function renderEvidenceReview(workflow, requirement, item, panel, history) {
+  const assessments = (history.assessments || []).filter((entry) => entry.evidence_id === item.id);
+  const decisions = (history.decisions || []).filter((entry) => entry.evidence_id === item.id);
+  const latest = assessments[assessments.length - 1];
+  const children = [
+    el("p", {
+      class: "review-note",
+      text: "The AI recommendation is not the final decision.",
+    }),
+    el("p", { class: "muted", text: history.confidence_meaning || "" }),
+  ];
+  if (!latest) {
+    children.push(el("p", { text: "No AI assessment yet." }));
+  } else {
+    children.push(
+      el("p", { text: `Assessment status: ${latest.status}` }),
+      el("p", { text: `AI recommendation: ${latest.recommendation || "None"}` }),
+    );
+    if (latest.failure_code) {
+      children.push(el("p", { text: `Assessment failed: ${latest.failure_code}` }));
+    }
+    for (const finding of latest.findings || []) {
+      children.push(el("p", { text: `${finding.status}: ${finding.explanation}` }));
+      if (finding.missing_information) {
+        children.push(el("p", { text: `Missing: ${finding.missing_information}` }));
+      }
+      if (finding.uncertainties) {
+        children.push(el("p", { text: `Uncertainty: ${finding.uncertainties}` }));
+      }
+      for (const reference of finding.references || []) {
+        const location = reference.page ? `Page ${reference.page}` : reference.location_note;
+        const excerpt = reference.excerpt ? ` “${reference.excerpt}”` : "";
+        children.push(el("p", { class: "muted", text: `${location}${excerpt}` }));
+      }
+    }
+    const narrative = latest.narrative || {};
+    if (narrative.reviewer_should_examine) {
+      children.push(el("p", { text: `Review before deciding: ${narrative.reviewer_should_examine}` }));
+    }
+  }
+  const assess = el("button", {
+    class: "button-secondary",
+    type: "button",
+    text: latest && latest.status === "failed" ? "Retry evidence review" : "Run evidence review",
+  });
+  assess.addEventListener("click", async () => {
+    assess.disabled = true;
+    try {
+      await api(
+        `/api/v1/workflows/${workflow.id}/requirements/${requirement.id}/evidence/${item.id}/assessments`,
+        { method: "POST", organization: activeOrganization.id },
+      );
+      await loadEvidenceReview(workflow, requirement, item, panel);
+    } catch (error) {
+      assess.disabled = false;
+      panel.prepend(banner(error.message));
+    }
+  });
+  children.push(assess);
+  const decided = decisions.some((entry) => entry.evidence_id === item.id && (
+    !latest || entry.assessment_id === latest.id || entry.assessment_id == null
+  ));
+  if (latest && !decided && latest.status === "completed") {
+    children.push(decisionControls(workflow, requirement, item, panel, latest));
+  }
+  if (!decided && (!latest || latest.status === "failed")) {
+    children.push(manualDecisionControls(workflow, requirement, item, panel));
+  }
+  if (assessments.length || decisions.length) {
+    children.push(el("p", { class: "fact-label", text: "History" }));
+    for (const assessment of assessments) {
+      children.push(el("p", {
+        class: "muted",
+        text: `Revision ${assessment.revision}: ${assessment.status}, recommendation ${assessment.recommendation || "none"}, ${assessment.initiated_at}`,
+      }));
+    }
+    for (const decision of decisions) {
+      children.push(el("p", {
+        class: "muted",
+        text: `${decision.outcome} by ${decision.reviewer_user_id} at ${decision.decided_at}${decision.explanation ? ` — ${decision.explanation}` : ""}`,
+      }));
+    }
+  }
+  panel.replaceChildren(...children);
+}
+
+function decisionControls(workflow, requirement, item, panel, latest) {
+  const reason = el("textarea", { "aria-label": "Decision explanation" });
+  const outcome = el("select", { "aria-label": "Override outcome" }, [
+    el("option", { value: "accepted", text: "Accept" }),
+    el("option", { value: "partially_accepted", text: "Partially accept" }),
+    el("option", { value: "rejected", text: "Reject" }),
+  ]);
+  const wrap = el("div", {}, [
+    el("label", { class: "field" }, [el("span", { text: "Reason or override explanation" }), reason]),
+    el("label", { class: "field" }, [el("span", { text: "Override outcome" }), outcome]),
+  ]);
+  const send = async (body) => {
+    try {
+      await api(
+        `/api/v1/workflows/${workflow.id}/requirements/${requirement.id}/evidence/${item.id}/decisions`,
+        { method: "POST", organization: activeOrganization.id, body },
+      );
+      await loadEvidenceReview(workflow, requirement, item, panel);
+    } catch (error) {
+      wrap.prepend(banner(error.message));
+    }
+  };
+  if (latest.recommendation === "accept" && latest.status === "completed") {
+    const accept = el("button", { class: "button", type: "button", text: "Accept evidence" });
+    accept.addEventListener("click", () => send({ action: "accept" }));
+    wrap.append(accept);
+  }
+  const reject = el("button", { class: "button-secondary", type: "button", text: "Reject evidence" });
+  reject.addEventListener("click", () => send({ action: "reject", explanation: reason.value }));
+  const override = el("button", { class: "button-secondary", type: "button", text: "Override recommendation" });
+  override.addEventListener("click", () => send({
+    action: "override",
+    outcome: outcome.value,
+    explanation: reason.value,
+  }));
+  wrap.append(reject, override);
+  return wrap;
+}
+
+function manualDecisionControls(workflow, requirement, item, panel) {
+  const reason = el("textarea", { "aria-label": "Manual decision explanation" });
+  const outcome = el("select", { "aria-label": "Manual decision outcome" }, [
+    el("option", { value: "accepted", text: "Accept" }),
+    el("option", { value: "partially_accepted", text: "Partially accept" }),
+    el("option", { value: "rejected", text: "Reject" }),
+  ]);
+  const button = el("button", {
+    class: "button-secondary",
+    type: "button",
+    text: "Record manual decision",
+  });
+  const wrap = el("div", {}, [
+    el("p", {
+      class: "muted",
+      text: "A manual decision is separate from the AI assessment and requires an explanation.",
+    }),
+    el("label", { class: "field" }, [el("span", { text: "Manual decision explanation" }), reason]),
+    el("label", { class: "field" }, [el("span", { text: "Manual outcome" }), outcome]),
+    button,
+  ]);
+  button.addEventListener("click", async () => {
+    try {
+      await api(
+        `/api/v1/workflows/${workflow.id}/requirements/${requirement.id}/evidence/${item.id}/decisions`,
+        {
+          method: "POST",
+          organization: activeOrganization.id,
+          body: { action: "manual", outcome: outcome.value, explanation: reason.value },
+        },
+      );
+      await loadEvidenceReview(workflow, requirement, item, panel);
+    } catch (error) {
+      wrap.prepend(banner(error.message));
+    }
+  });
+  return wrap;
 }
 
 function submissionControls(workflow, requirement) {

@@ -7,6 +7,7 @@ from typing import Annotated, Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Header, Request, status
+from fastapi.responses import Response
 from fastapi.exceptions import RequestValidationError
 from pydantic import Field, ValidationError
 
@@ -210,10 +211,29 @@ def download_evidence_file(
     requirement_id: UUID,
     evidence_id: UUID,
     service: Service,
-) -> None:
-    """Member download. Unscanned files are refused and no object URL is returned."""
+) -> Response:
+    """Return an authorized download. The file remains unscanned and is not rendered."""
 
-    service.evidence_file_status(workflow_id, requirement_id, evidence_id)
+    located = service.download_evidence_file(workflow_id, requirement_id, evidence_id)
+    filename = _download_filename(located.original_filename)
+    return Response(
+        content=located.content,
+        media_type="application/octet-stream",
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "X-Content-Type-Options": "nosniff",
+            "Cache-Control": "no-store",
+            "Content-Security-Policy": "default-src 'none'",
+        },
+    )
+
+
+def _download_filename(name: str) -> str:
+    cleaned = "".join(
+        character if character.isalnum() or character in "._-" else "_"
+        for character in name
+    )
+    return cleaned or "evidence"
 
 
 async def _submit_multipart(

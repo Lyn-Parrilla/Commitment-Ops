@@ -44,15 +44,17 @@ def test_other_tenant_cannot_read_evidence_through_the_application(
     assert hidden_list.status_code == 200
     assert hidden_list.json() == []
     assert anonymous.status_code == 401
-    assert owner.status_code == 409
-    assert owner.json()["error"]["message"] == "This file is not available for download."
-    assert _VICTIM_BYTES not in owner.content
+    assert owner.status_code == 200
+    assert owner.content == _VICTIM_BYTES
+    assert owner.headers["x-content-type-options"] == "nosniff"
+    assert owner.headers["content-disposition"].startswith("attachment;")
     assert stored.storage_key not in owner.text
+    assert stored.storage_key not in str(owner.headers)
     uploaded = visible["requirements"][0]["evidence"][0]["file"]
     assert uploaded["original_filename"] == "notes.pdf"
     assert uploaded["scan_status"] == "unscanned"
     assert "storage_key" not in str(visible)
-    assert reads == []
+    assert reads == [stored.storage_key]
     assert deletes == []
     assert api_client.evidence_storage._objects[stored.storage_key].body == _VICTIM_BYTES
     assert _stored_file_for_requirement(
@@ -139,8 +141,9 @@ def test_other_tenant_cannot_overwrite_or_delete_the_object(
     victim_row = _stored_file_for_requirement(api_session_factory, requirement["id"])
     assert victim_row.storage_key == stored.storage_key
     owner = api_client.get(download)
-    assert owner.status_code == 409
-    assert _VICTIM_BYTES not in owner.content
+    assert owner.status_code == 200
+    assert owner.content == _VICTIM_BYTES
+    assert owner.headers["content-disposition"].startswith("attachment;")
 
 
 def test_other_tenant_failure_and_cleanup_leave_the_victim_object(

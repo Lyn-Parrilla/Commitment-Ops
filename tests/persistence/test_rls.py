@@ -113,7 +113,8 @@ def test_application_role_is_subject_to_forced_rls(postgres_engine) -> None:
                     'organizations', 'organization_memberships', 'people',
                     'workflows', 'requirements', 'evidence', 'audit_events',
                     'assistance_proposals', 'assistance_proposal_events',
-                    'submission_links', 'source_documents'
+                    'submission_links', 'source_documents',
+                    'evidence_assessments', 'evidence_review_decisions'
                   )
                   AND pg_class.relrowsecurity
                   AND pg_class.relforcerowsecurity
@@ -131,7 +132,7 @@ def test_application_role_is_subject_to_forced_rls(postgres_engine) -> None:
     assert can_create_role is False
     assert can_create_db is False
     assert can_login is False
-    assert forced == 11
+    assert forced == 13
 
 
 def test_cross_tenant_statements_fail_closed(postgres_engine) -> None:
@@ -235,6 +236,83 @@ def test_cross_tenant_statements_fail_closed(postgres_engine) -> None:
             {"workflow_id": seeded["workflow_b"]},
         )
     assert preserved == "Organization B"
+
+
+def test_evidence_locator_returns_a_key_only_to_the_owning_member(postgres_engine) -> None:
+    seeded = _seed(postgres_engine)
+    file_id = uuid4()
+    storage_key = f"{seeded['org_a']}/{seeded['evidence_a']}/{'a' * 32}"
+    with postgres_engine.begin() as connection:
+        connection.execute(
+            text(
+                """
+                INSERT INTO evidence_files (
+                    id, evidence_id, organization_id, storage_key,
+                    original_filename, media_type, byte_size,
+                    checksum_sha256, uploaded_at, scan_status
+                )
+                VALUES (
+                    :id, :evidence_id, :organization_id, :storage_key,
+                    'notes.pdf', 'application/pdf', 24,
+                    :checksum, :uploaded_at, 'unscanned'
+                )
+                """
+            ),
+            {
+                "id": file_id,
+                "evidence_id": seeded["evidence_a"],
+                "organization_id": seeded["org_a"],
+                "storage_key": storage_key,
+                "checksum": "b" * 64,
+                "uploaded_at": datetime.now(UTC),
+            },
+        )
+
+    with postgres_engine.connect() as connection:
+        transaction = connection.begin()
+        _assume_member(connection, seeded["user_a"], seeded["org_a"])
+        owned = connection.execute(
+            text(
+                """
+                SELECT storage_key
+                FROM locate_member_evidence_file(
+                    :workflow_id, :requirement_id, :evidence_id
+                )
+                """
+            ),
+            {
+                "workflow_id": seeded["workflow_a"],
+                "requirement_id": seeded["requirement_a"],
+                "evidence_id": seeded["evidence_a"],
+            },
+        ).scalar()
+        with pytest.raises(SQLAlchemyError):
+            with connection.begin_nested():
+                connection.execute(text("SELECT storage_key FROM evidence_files"))
+        transaction.rollback()
+
+    with postgres_engine.connect() as connection:
+        transaction = connection.begin()
+        _assume_member(connection, seeded["user_b"], seeded["org_b"])
+        hidden = connection.execute(
+            text(
+                """
+                SELECT storage_key
+                FROM locate_member_evidence_file(
+                    :workflow_id, :requirement_id, :evidence_id
+                )
+                """
+            ),
+            {
+                "workflow_id": seeded["workflow_a"],
+                "requirement_id": seeded["requirement_a"],
+                "evidence_id": seeded["evidence_a"],
+            },
+        ).scalar()
+        transaction.rollback()
+
+    assert owned == storage_key
+    assert hidden is None
 
 
 def test_source_document_is_invisible_to_another_organization(postgres_engine) -> None:

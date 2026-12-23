@@ -22,7 +22,7 @@ The first use case is grant deliverable accountability. Workflow types also cove
 | --- | --- | --- | --- |
 | 1 | Document Intelligence | Read a grant or contract and propose requirements for a person to approve | Implemented for the supported PDF and DOCX path |
 | 2 | Behavioral Intelligence | Notice work that is overdue or blocked and record a human decision, execution, and outcome | Partial foundation |
-| 3 | Deliverable Verification | Receive submitted evidence and store files privately; AI verification and acceptance are not yet implemented. | Partial foundation |
+| 3 | Evidence Intelligence | Retrieve submitted evidence, compare it with the approved requirement, recommend, and wait for a staff decision | Implemented for the bounded extraction path |
 
 The agents share one workflow, one organization boundary, and one human-approval rule. An agent may recommend. It does not make an authoritative requirement or an engagement change by itself.
 
@@ -61,20 +61,36 @@ An authenticated member can approve, reject, or dismiss a proposal. Only an appr
 
 Predictive behavioral analysis is not implemented. The application does not identify personal work patterns, organizational bottlenecks, or personalized assistance from historical outcomes. It does not observe communications, score individuals, or change an engagement strategy. Those remain planned, and any future recommendation still requires explicit human approval before it changes how work is assigned or followed up.
 
-## Agent 3 — Deliverable Verification
+## Agent 3 — Evidence Intelligence
 
-This agent is the evidence path for an approved requirement. It can receive a submission and store a file. It cannot decide that the file proves the requirement was met.
+This agent reviews evidence submitted for an approved requirement. It recommends. It does not accept evidence, reject evidence, or complete the requirement.
 
 ### Implemented
 
 - Evidence metadata is attached to a requirement: description, type, submitter, timestamp, reference, and status.
 - An authorized member can create a submission link. The public submission route accepts evidence for that link.
 - Private object storage uses an S3-compatible endpoint. The application generates every key, writes one private bucket, and does not return an object URL. Storage credentials are separate from `SUPABASE_SERVICE_ROLE_KEY`. Source-document keys and evidence keys are different shapes, so evidence cleanup does not treat a source document as evidence.
-- A member route reports evidence-file status and then refuses the download. It does not return object bytes or an object URL.
+- An authenticated member downloads evidence only after the organization, workflow, requirement, and evidence identifiers agree. The response is an attachment with `X-Content-Type-Options: nosniff`. The storage key stays on the server. On PostgreSQL the application role cannot select `evidence_files.storage_key`. A security-definer locator returns the key only for an active member of the current organization.
+- Files stay `unscanned`. The interface says the file has not been checked for malware. There is no scanning step.
+- A member starts an assessment. The agent uses the same authorized read. PDF and DOCX use the existing extractor. CSV is read as text without invented page numbers. The model receives the approved requirement and the extracted text, marked as untrusted data. Instructions inside the file cannot approve work or change application rules.
+- Findings are grounded after the model returns. An excerpt or page that is not in the extracted text is discarded. A `met` or `partially_met` finding without a grounded excerpt becomes `insufficient_information`. The stored recommendation is derived from the grounded findings. `accept` means the agent recommends acceptance. It does not mean staff accepted the evidence.
+- A pending assessment holds a 120-second lease. An expired lease is marked failed with `assessment_expired`, and a retry creates a new revision. A stale worker cannot finish an attempt it no longer owns. Completed and failed assessment rows cannot be updated.
+- Staff may accept an `accept` recommendation, reject with a required reason, or override with an explanation only after a completed assessment. If assessment is failed or absent, staff can still download the evidence and record a separate manual decision with an explanation. The reviewer is the JWT subject. Each assessment revision and each decision is kept. Audit events use the existing workflow audit history: `evidence.assessment_started`, `evidence.assessment_completed`, `evidence.assessment_failed`, `evidence.assessment_expired`, `evidence.accepted`, `evidence.rejected`, `evidence.overridden`, and `evidence.manual_decision`.
+- Evidence review status, the AI recommendation, the staff decision, and requirement fulfillment stay separate. Uploading or recommending acceptance does not complete the requirement.
 
-### Planned, and not implemented
+### Limitations
 
-AI evidence verification is not implemented. Nothing compares a submitted file with the requirement, classifies it as sufficient, or completes the requirement because a model accepted it. Recognition engines are not implemented. A person remains responsible for judging the evidence.
+The permission model is active organization membership. There is no separate approver role. Any active member can download evidence and record a decision. That limitation is unchanged.
+
+PNG, JPEG, and XLSX evidence can be stored and downloaded. The current extractor does not read them, so assessment records `unsupported_evidence_type` and `needs_human_review`. Some PDFs yield no text. Those assessments fail safely.
+
+Evidence assessment sends extracted text only to `LLM_API_BASE_URL` after checking that the origin is HTTPS, or HTTP on localhost. The earlier document-interpretation client does not apply that same origin check. Assessment prompts are not written to logs by this workflow. A live model is not part of the standard test suite.
+
+Confidence is model-reported certainty about a finding, from 0 to 1. It is not a measured probability.
+
+### Not implemented
+
+Malware scanning, autonomous acceptance, autonomous completion, recognition engines, and live-model evaluation are not implemented.
 
 ## Shared principles
 
@@ -116,7 +132,8 @@ The following are outside the current source tree. Do not describe them as prese
 - Claude, or any provider other than the configured OpenAI-compatible chat endpoint
 - RAG, embeddings, vector databases, fine-tuning, and model training
 - Predictive behavioral analysis and personalized engagement
-- AI evidence verification and document recognition
+- Malware scanning and autonomous evidence acceptance
+- Document recognition for images and spreadsheets
 - Scheduled reports, email delivery, and multiple-approver policies
 - Administrative membership management, role-based permissions, and token revocation
 

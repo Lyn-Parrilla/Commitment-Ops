@@ -15,6 +15,12 @@ from app.application import WorkflowService
 from app.application.assistance import AssistanceService
 from app.application.discovery import DiscoveryService
 from app.application.document_intake import DocumentIntakeService
+from app.application.evidence_assessment import (
+    EvidenceAssessor,
+    configured_evidence_assessor,
+)
+from app.application.evidence_review import EvidenceReviewService
+from app.persistence.evidence_review import EvidenceReviewRepository
 from app.application.document_interpretation import (
     DocumentInterpreter,
     configured_interpreter,
@@ -221,6 +227,56 @@ def get_submission_service(
         submission_repository,
         organization_id=organization_id,
         user_id=principal.user_id,
+    )
+
+
+def get_evidence_assessor() -> EvidenceAssessor:
+    from app.config import get_settings
+
+    return configured_evidence_assessor(get_settings())
+
+
+def get_evidence_review_repository() -> EvidenceReviewRepository:
+    return EvidenceReviewRepository(_session_factory())
+
+
+def get_evidence_review_service(
+    principal: Annotated[
+        AuthenticatedPrincipal,
+        Depends(get_authenticated_principal),
+    ],
+    organization_id: Annotated[UUID, Header(alias="X-Organization-ID")],
+    workflow_repository: Annotated[
+        WorkflowRepository,
+        Depends(get_workflow_repository),
+    ],
+    submission_service: Annotated[
+        SubmissionService,
+        Depends(get_submission_service),
+    ],
+    reviews: Annotated[
+        EvidenceReviewRepository,
+        Depends(get_evidence_review_repository),
+    ],
+    assessor: Annotated[EvidenceAssessor, Depends(get_evidence_assessor)],
+    organization_repository: Annotated[
+        OrganizationRepository,
+        Depends(get_organization_repository),
+    ],
+) -> EvidenceReviewService:
+    if not organization_repository.has_active_membership(
+        organization_id=organization_id,
+        user_id=principal.user_id,
+    ):
+        raise OrganizationAccessDeniedError
+    return EvidenceReviewService(
+        workflow_repository,
+        submission_service,
+        reviews,
+        assessor,
+        organization_id=organization_id,
+        user_id=principal.user_id,
+        actor_reference=principal.actor_reference,
     )
 
 
