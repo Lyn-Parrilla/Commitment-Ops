@@ -216,7 +216,15 @@ class WorkflowRepository:
         organization_id: UUID | None = None,
         actor_reference: str | None = None,
         correlation_id: str | None = None,
+        session: Session | None = None,
     ) -> None:
+        """Save one workflow.
+
+        Without ``session``, this opens and commits its own tenant transaction.
+        With ``session``, the caller owns that transaction and this method does
+        not commit or roll back.
+        """
+
         if workflow.organization_id is None:
             raise InvalidAssociationError(
                 "workflow must belong to an organization"
@@ -230,40 +238,78 @@ class WorkflowRepository:
             )
         self._validate_aggregate(workflow)
         try:
-            with tenant_session(
-                self._session_factory,
-                write=True,
-                user_id=user_id,
-                organization_id=organization_id or workflow.organization_id,
-            ) as session:
-                existing = session.get(WorkflowRecord, workflow.id)
-                before_state = (
-                    _audit_snapshot(_to_domain(existing)) if existing else None
-                )
-                self._save_aggregate(session, workflow, existing)
-                occurred_at = datetime.now(UTC)
-                actor = _clean_optional(actor_reference)
-                correlation = _clean_optional(correlation_id)
-                after_state = _audit_snapshot(workflow)
-                for index, change in enumerate(
-                    derive_workflow_audit_changes(before_state, after_state)
-                ):
-                    session.add(
-                        AuditEventRecord(
-                            occurred_at=occurred_at + timedelta(microseconds=index),
-                            entity_type="workflow",
-                            entity_id=workflow.id,
-                            event_type=change.event_type,
-                            before_state=change.before_state,
-                            after_state=change.after_state,
-                            actor_reference=actor,
-                            correlation_id=correlation,
-                        )
+            if session is None:
+                with tenant_session(
+                    self._session_factory,
+                    write=True,
+                    user_id=user_id,
+                    organization_id=organization_id or workflow.organization_id,
+                ) as owned:
+                    self._persist(
+                        owned,
+                        workflow,
+                        actor_reference=actor_reference,
+                        correlation_id=correlation_id,
                     )
+            else:
+                self._persist(
+                    session,
+                    workflow,
+                    actor_reference=actor_reference,
+                    correlation_id=correlation_id,
+                )
         except PersistenceError:
             raise
         except SQLAlchemyError as exc:
             raise_persistence_failure("workflow persistence failed", exc)
+
+    def _persist(
+        self,
+        session: Session,
+        workflow: Workflow,
+        *,
+        actor_reference: str | None,
+        correlation_id: str | None,
+    ) -> None:
+        existing = session.get(WorkflowRecord, workflow.id)
+        before_state = _audit_snapshot(_to_domain(existing)) if existing else None
+        self._save_aggregate(session, workflow, existing)
+        self._append_audit_events(
+            session,
+            workflow,
+            before_state=before_state,
+            actor_reference=actor_reference,
+            correlation_id=correlation_id,
+        )
+
+    def _append_audit_events(
+        self,
+        session: Session,
+        workflow: Workflow,
+        *,
+        before_state: dict | None,
+        actor_reference: str | None,
+        correlation_id: str | None,
+    ) -> None:
+        occurred_at = datetime.now(UTC)
+        actor = _clean_optional(actor_reference)
+        correlation = _clean_optional(correlation_id)
+        after_state = _audit_snapshot(workflow)
+        for index, change in enumerate(
+            derive_workflow_audit_changes(before_state, after_state)
+        ):
+            session.add(
+                AuditEventRecord(
+                    occurred_at=occurred_at + timedelta(microseconds=index),
+                    entity_type="workflow",
+                    entity_id=workflow.id,
+                    event_type=change.event_type,
+                    before_state=change.before_state,
+                    after_state=change.after_state,
+                    actor_reference=actor,
+                    correlation_id=correlation,
+                )
+            )
 
     def get(
         self,

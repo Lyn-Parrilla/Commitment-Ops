@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import date
 from enum import StrEnum
 from uuid import UUID
@@ -21,12 +22,22 @@ from app.domain.discovery import (
 )
 from app.domain.enums import RequirementProvenance
 from app.domain.models import Person, Requirement
+from sqlalchemy.orm import Session
+
 from app.persistence.discovery_repository import DiscoveryRepository
 
 
 class CandidateReviewAction(StrEnum):
     APPROVE = "approve"
     REJECT = "reject"
+
+
+@dataclass(frozen=True)
+class ReviewedCandidate:
+    """The reviewed candidate and, only after approval, its requirement."""
+
+    candidate: RequirementCandidate
+    requirement: Requirement | None = None
 
 
 class DiscoveryService:
@@ -61,6 +72,7 @@ class DiscoveryService:
         source_location: SourceLocation | None = None,
         discovery_reason: str | None = None,
         confidence: float | None = None,
+        session: Session | None = None,
     ) -> RequirementCandidate:
         candidate = RequirementCandidate.discover(
             source_document=source_document,
@@ -77,7 +89,7 @@ class DiscoveryService:
             discovery_reason=discovery_reason,
             confidence=confidence,
         )
-        self._save(candidate)
+        self._save(candidate, session=session)
         return candidate
 
     def revise_candidate(
@@ -97,14 +109,32 @@ class DiscoveryService:
         *,
         note: str | None = None,
         reason: str | None = None,
-    ) -> RequirementCandidate:
+        session: Session | None = None,
+    ) -> ReviewedCandidate:
+        """Record a human decision.
+
+        The reviewer is the authenticated principal held by this service.
+        Passing ``session`` keeps the decision in the caller's transaction.
+        The model is not a reviewer and cannot call this path.
+        """
+
         candidate = self.get_candidate(candidate_id)
+        requirement = None
         if action == CandidateReviewAction.APPROVE:
-            candidate.approve(reviewer=self._reviewer, note=note)
+            requirement = candidate.approve(
+                reviewer=self._reviewer,
+                note=note,
+            ).requirement
         else:
             candidate.reject(reviewer=self._reviewer, reason=reason or "")
-        self._save(candidate)
-        return candidate
+        self._save(candidate, session=session)
+        return ReviewedCandidate(candidate=candidate, requirement=requirement)
+
+    def list_candidates(self) -> list[RequirementCandidate]:
+        return self._repository.list_candidates(
+            organization_id=self._organization_id,
+            user_id=self._user_id,
+        )
 
     def record_human_added(
         self,
@@ -148,9 +178,15 @@ class DiscoveryService:
             raise LearningSignalNotFoundError(signal_id)
         return signal
 
-    def _save(self, candidate: RequirementCandidate) -> None:
+    def _save(
+        self,
+        candidate: RequirementCandidate,
+        *,
+        session: Session | None = None,
+    ) -> None:
         self._repository.save_candidate(
             candidate,
             organization_id=self._organization_id,
             user_id=self._user_id,
+            session=session,
         )

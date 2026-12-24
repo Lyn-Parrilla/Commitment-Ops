@@ -36,6 +36,8 @@ from app.domain.assistance import (
 )
 from app.domain.discovery import (
     DiscoveryClassification,
+    DocumentProcessingStatus,
+    DocumentType,
     HumanDecision,
 )
 from app.domain.enums import (
@@ -260,6 +262,11 @@ class EvidenceRecord(Base):
             name="ck_evidence_submitter_identity",
         ),
         Index("ix_evidence_requirement", "requirement_id"),
+        UniqueConstraint(
+            "id",
+            "requirement_id",
+            name="uq_evidence_id_requirement_id",
+        ),
     )
 
     id: Mapped[UUID] = mapped_column(Uuid, primary_key=True)
@@ -316,6 +323,11 @@ class EvidenceFileRecord(Base):
     __table_args__ = (
         UniqueConstraint("evidence_id", name="uq_evidence_files_evidence_id"),
         UniqueConstraint("storage_key", name="uq_evidence_files_storage_key"),
+        UniqueConstraint(
+            "id",
+            "evidence_id",
+            name="uq_evidence_files_id_evidence_id",
+        ),
         CheckConstraint(
             "byte_size >= 1 AND byte_size <= 10485760",
             name="ck_evidence_files_byte_size",
@@ -787,3 +799,338 @@ class AssistanceProposalEventRecord(Base):
     actor_user_id: Mapped[UUID] = mapped_column(Uuid, nullable=False)
     occurred_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False)
     detail: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False)
+
+
+class SourceDocumentRecord(Base):
+    """Private grant or contract file for one workflow. Bytes stay in object storage."""
+
+    __tablename__ = "source_documents"
+    __table_args__ = (
+        CheckConstraint(
+            f"document_type IN ({_allowed_values(DocumentType)})",
+            name="ck_source_documents_document_type",
+        ),
+        CheckConstraint(
+            f"processing_status IN ({_allowed_values(DocumentProcessingStatus)})",
+            name="ck_source_documents_processing_status",
+        ),
+        CheckConstraint(
+            "byte_size BETWEEN 1 AND 10485760",
+            name="ck_source_documents_byte_size",
+        ),
+        CheckConstraint(
+            "length(checksum_sha256) = 64",
+            name="ck_source_documents_checksum",
+        ),
+        CheckConstraint(
+            "length(storage_key) = 118 AND storage_key LIKE 'sources/%'",
+            name="ck_source_documents_storage_key",
+        ),
+        CheckConstraint(
+            "failure_code IS NULL OR failure_code IN ("
+            "'no_extractable_text', 'interpretation_unavailable', "
+            "'interpretation_invalid', 'interpretation_failed')",
+            name="ck_source_documents_failure_code",
+        ),
+        ForeignKeyConstraint(
+            ["workflow_id", "organization_id"],
+            ["workflows.id", "workflows.organization_id"],
+            name="fk_source_documents_workflow_organization",
+            ondelete="RESTRICT",
+        ),
+        UniqueConstraint(
+            "organization_id",
+            "workflow_id",
+            "checksum_sha256",
+            name="uq_source_documents_workflow_checksum",
+        ),
+        Index("ix_source_documents_organization_id", "organization_id"),
+        Index("ix_source_documents_workflow_id", "workflow_id"),
+    )
+
+    id: Mapped[UUID] = mapped_column(Uuid, primary_key=True)
+    organization_id: Mapped[UUID] = mapped_column(
+        Uuid,
+        ForeignKey(
+            "organizations.id",
+            name="fk_source_documents_organization_id",
+            ondelete="RESTRICT",
+        ),
+        nullable=False,
+    )
+    workflow_id: Mapped[UUID] = mapped_column(Uuid, nullable=False)
+    filename: Mapped[str] = mapped_column(String(200), nullable=False)
+    media_type: Mapped[str] = mapped_column(String(120), nullable=False)
+    byte_size: Mapped[int] = mapped_column(Integer, nullable=False)
+    checksum_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    document_type: Mapped[str] = mapped_column(String(40), nullable=False)
+    storage_key: Mapped[str] = mapped_column(String(118), nullable=False)
+    processing_status: Mapped[str] = mapped_column(String(20), nullable=False)
+    failure_code: Mapped[str | None] = mapped_column(String(40))
+    text_truncated: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("false")
+    )
+    extracted_pages: Mapped[list[dict[str, Any]] | None] = mapped_column(JSON)
+    uploaded_by_user_id: Mapped[UUID] = mapped_column(Uuid, nullable=False)
+    uploaded_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False)
+
+
+class EvidenceAssessmentRecord(Base):
+    """One assessment revision. Later revisions do not rewrite this row's findings."""
+
+    __tablename__ = "evidence_assessments"
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('pending', 'completed', 'failed')",
+            name="ck_evidence_assessments_status",
+        ),
+        CheckConstraint(
+            "(status = 'pending' AND lease_token IS NOT NULL AND lease_expires_at IS NOT NULL) "
+            "OR (status <> 'pending')",
+            name="ck_evidence_assessments_pending_lease",
+        ),
+        CheckConstraint(
+            "recommendation IS NULL OR recommendation IN ("
+            "'accept', 'partially_accept', 'reject', 'needs_human_review')",
+            name="ck_evidence_assessments_recommendation",
+        ),
+        CheckConstraint(
+            "revision >= 1",
+            name="ck_evidence_assessments_revision",
+        ),
+        CheckConstraint(
+            "length(evidence_checksum) = 64",
+            name="ck_evidence_assessments_checksum",
+        ),
+        UniqueConstraint(
+            "evidence_id",
+            "revision",
+            name="uq_evidence_assessments_evidence_revision",
+        ),
+        ForeignKeyConstraint(
+            ["organization_id"],
+            ["organizations.id"],
+            name="fk_evidence_assessments_organization_id",
+            ondelete="RESTRICT",
+        ),
+        ForeignKeyConstraint(
+            ["requirement_id"],
+            ["requirements.id"],
+            name="fk_evidence_assessments_requirement_id",
+            ondelete="RESTRICT",
+        ),
+        ForeignKeyConstraint(
+            ["evidence_id"],
+            ["evidence.id"],
+            name="fk_evidence_assessments_evidence_id",
+            ondelete="RESTRICT",
+        ),
+        ForeignKeyConstraint(
+            ["requirement_id", "workflow_id"],
+            ["requirements.id", "requirements.workflow_id"],
+            name="fk_evidence_assessments_requirement_workflow",
+            ondelete="RESTRICT",
+        ),
+        ForeignKeyConstraint(
+            ["workflow_id", "organization_id"],
+            ["workflows.id", "workflows.organization_id"],
+            name="fk_evidence_assessments_workflow_organization",
+            ondelete="RESTRICT",
+        ),
+        ForeignKeyConstraint(
+            ["evidence_id", "requirement_id"],
+            ["evidence.id", "evidence.requirement_id"],
+            name="fk_evidence_assessments_evidence_requirement",
+            ondelete="RESTRICT",
+        ),
+        ForeignKeyConstraint(
+            ["evidence_file_id", "evidence_id"],
+            ["evidence_files.id", "evidence_files.evidence_id"],
+            name="fk_evidence_assessments_file_evidence",
+            ondelete="RESTRICT",
+        ),
+        UniqueConstraint(
+            "id",
+            "evidence_id",
+            "requirement_id",
+            "workflow_id",
+            "organization_id",
+            name="uq_evidence_assessments_relationship",
+        ),
+        Index("ix_evidence_assessments_organization", "organization_id"),
+        Index("ix_evidence_assessments_evidence", "evidence_id"),
+        Index(
+            "uq_evidence_assessments_one_pending",
+            "evidence_id",
+            unique=True,
+            sqlite_where=text("status = 'pending'"),
+            postgresql_where=text("status = 'pending'"),
+        ),
+    )
+
+    id: Mapped[UUID] = mapped_column(Uuid, primary_key=True)
+    organization_id: Mapped[UUID] = mapped_column(Uuid, nullable=False)
+    workflow_id: Mapped[UUID] = mapped_column(Uuid, nullable=False)
+    requirement_id: Mapped[UUID] = mapped_column(Uuid, nullable=False)
+    evidence_id: Mapped[UUID] = mapped_column(Uuid, nullable=False)
+    evidence_file_id: Mapped[UUID | None] = mapped_column(Uuid)
+    evidence_checksum: Mapped[str] = mapped_column(String(64), nullable=False)
+    revision: Mapped[int] = mapped_column(Integer, nullable=False)
+    status: Mapped[str] = mapped_column(String(20), nullable=False)
+    recommendation: Mapped[str | None] = mapped_column(String(30))
+    findings: Mapped[list[dict[str, Any]] | None] = mapped_column(JSON)
+    narrative: Mapped[dict[str, Any] | None] = mapped_column(JSON)
+    model_provider: Mapped[str] = mapped_column(String(40), nullable=False)
+    model_name: Mapped[str] = mapped_column(String(120), nullable=False)
+    failure_code: Mapped[str | None] = mapped_column(String(40))
+    extraction_note: Mapped[str | None] = mapped_column(Text)
+    initiated_by_user_id: Mapped[UUID] = mapped_column(Uuid, nullable=False)
+    initiated_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False)
+    completed_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    lease_token: Mapped[UUID | None] = mapped_column(Uuid)
+    lease_expires_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+
+
+class EvidenceReviewDecisionRecord(Base):
+    """Staff decision for one assessment. The original recommendation stays on the assessment."""
+
+    __tablename__ = "evidence_review_decisions"
+    __table_args__ = (
+        CheckConstraint(
+            "action IN ('accept', 'reject', 'override', 'manual')",
+            name="ck_evidence_review_decisions_action",
+        ),
+        CheckConstraint(
+            "basis IN ('assessment', 'manual')",
+            name="ck_evidence_review_decisions_basis",
+        ),
+        CheckConstraint(
+            "outcome IN ('accepted', 'rejected', 'partially_accepted')",
+            name="ck_evidence_review_decisions_outcome",
+        ),
+        UniqueConstraint(
+            "assessment_id",
+            name="uq_evidence_review_decisions_assessment",
+        ),
+        Index(
+            "uq_evidence_review_decisions_manual_evidence",
+            "evidence_id",
+            unique=True,
+            sqlite_where=text("assessment_id IS NULL"),
+            postgresql_where=text("assessment_id IS NULL"),
+        ),
+        ForeignKeyConstraint(
+            ["organization_id"],
+            ["organizations.id"],
+            name="fk_evidence_review_decisions_organization_id",
+            ondelete="RESTRICT",
+        ),
+        ForeignKeyConstraint(
+            ["evidence_id"],
+            ["evidence.id"],
+            name="fk_evidence_review_decisions_evidence_id",
+            ondelete="RESTRICT",
+        ),
+        ForeignKeyConstraint(
+            ["assessment_id"],
+            ["evidence_assessments.id"],
+            name="fk_evidence_review_decisions_assessment_id",
+            ondelete="RESTRICT",
+        ),
+        ForeignKeyConstraint(
+            [
+                "assessment_id",
+                "evidence_id",
+                "requirement_id",
+                "workflow_id",
+                "organization_id",
+            ],
+            [
+                "evidence_assessments.id",
+                "evidence_assessments.evidence_id",
+                "evidence_assessments.requirement_id",
+                "evidence_assessments.workflow_id",
+                "evidence_assessments.organization_id",
+            ],
+            name="fk_evidence_review_decisions_assessment_relationship",
+            ondelete="RESTRICT",
+        ),
+        ForeignKeyConstraint(
+            ["evidence_id", "requirement_id"],
+            ["evidence.id", "evidence.requirement_id"],
+            name="fk_evidence_review_decisions_evidence_requirement",
+            ondelete="RESTRICT",
+        ),
+        ForeignKeyConstraint(
+            ["requirement_id", "workflow_id"],
+            ["requirements.id", "requirements.workflow_id"],
+            name="fk_evidence_review_decisions_requirement_workflow",
+            ondelete="RESTRICT",
+        ),
+        ForeignKeyConstraint(
+            ["workflow_id", "organization_id"],
+            ["workflows.id", "workflows.organization_id"],
+            name="fk_evidence_review_decisions_workflow_organization",
+            ondelete="RESTRICT",
+        ),
+        Index("ix_evidence_review_decisions_organization", "organization_id"),
+        Index("ix_evidence_review_decisions_evidence", "evidence_id"),
+    )
+
+    id: Mapped[UUID] = mapped_column(Uuid, primary_key=True)
+    organization_id: Mapped[UUID] = mapped_column(Uuid, nullable=False)
+    workflow_id: Mapped[UUID] = mapped_column(Uuid, nullable=False)
+    requirement_id: Mapped[UUID] = mapped_column(Uuid, nullable=False)
+    evidence_id: Mapped[UUID] = mapped_column(Uuid, nullable=False)
+    assessment_id: Mapped[UUID | None] = mapped_column(Uuid)
+    basis: Mapped[str] = mapped_column(String(20), nullable=False)
+    action: Mapped[str] = mapped_column(String(20), nullable=False)
+    outcome: Mapped[str] = mapped_column(String(30), nullable=False)
+    explanation: Mapped[str | None] = mapped_column(Text)
+    original_recommendation: Mapped[str | None] = mapped_column(String(30))
+    reviewer_user_id: Mapped[UUID] = mapped_column(Uuid, nullable=False)
+    decided_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False)
+
+
+_ASSESSMENT_IMMUTABLE_SQLITE = DDL(
+    """
+    CREATE TRIGGER evidence_assessments_immutable
+    BEFORE UPDATE ON evidence_assessments
+    FOR EACH ROW
+    WHEN OLD.status IN ('completed', 'failed')
+    BEGIN
+        SELECT RAISE(ABORT, 'completed evidence assessment cannot be changed');
+    END
+    """
+)
+_ASSESSMENT_IMMUTABLE_POSTGRES = DDL(
+    """
+    CREATE OR REPLACE FUNCTION evidence_assessments_immutable()
+    RETURNS trigger
+    LANGUAGE plpgsql
+    SET search_path = pg_catalog
+    AS $body$
+    BEGIN
+        IF OLD.status IN ('completed', 'failed') THEN
+            RAISE EXCEPTION 'completed evidence assessment cannot be changed';
+        END IF;
+        RETURN NEW;
+    END
+    $body$;
+    CREATE TRIGGER evidence_assessments_immutable
+    BEFORE UPDATE ON evidence_assessments
+    FOR EACH ROW
+    EXECUTE PROCEDURE evidence_assessments_immutable()
+    """
+)
+
+event.listen(
+    EvidenceAssessmentRecord.__table__,
+    "after_create",
+    _ASSESSMENT_IMMUTABLE_SQLITE.execute_if(dialect="sqlite"),
+)
+event.listen(
+    EvidenceAssessmentRecord.__table__,
+    "after_create",
+    _ASSESSMENT_IMMUTABLE_POSTGRES.execute_if(dialect="postgresql"),
+)

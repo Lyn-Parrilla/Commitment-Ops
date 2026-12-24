@@ -7,7 +7,6 @@ from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
 from app.application.exceptions import (
-    EvidenceFileUnavailableError,
     RequirementNotFoundError,
     ResourceNotFoundError,
     SubmissionLinkNotFoundError,
@@ -22,7 +21,11 @@ from app.domain.submissions import (
     submission_token_hash,
 )
 from app.persistence.repository import WorkflowRepository
-from app.persistence.submissions import StoredSubmissionLink, SubmissionRepository
+from app.persistence.submissions import (
+    LocatedEvidenceFile,
+    StoredSubmissionLink,
+    SubmissionRepository,
+)
 
 
 @dataclass(frozen=True)
@@ -86,18 +89,30 @@ class SubmissionService:
     ) -> None:
         """Authorize a member, then refuse the file until it has been scanned."""
 
+        self.download_evidence_file(workflow_id, requirement_id, evidence_id)
+
+    def download_evidence_file(
+        self,
+        workflow_id: UUID,
+        requirement_id: UUID,
+        evidence_id: UUID,
+    ) -> LocatedEvidenceFile:
+        """Return an authorized member's evidence bytes. The file stays unscanned."""
+
         workflow = self._require_workflow(workflow_id)
-        _require_requirement(workflow.requirements, requirement_id)
-        status = self._submissions.file_download_status(
+        requirement = _require_requirement(workflow.requirements, requirement_id)
+        if not any(item.id == evidence_id for item in requirement.evidence):
+            raise ResourceNotFoundError("evidence was not found")
+        located = self._submissions.read_authorized_file(
             organization_id=self._organization_id,
             user_id=self._user_id,
             workflow_id=workflow_id,
             requirement_id=requirement_id,
             evidence_id=evidence_id,
         )
-        if status == "missing":
+        if located is None:
             raise ResourceNotFoundError("evidence was not found")
-        raise EvidenceFileUnavailableError
+        return located
 
     def list_links(
         self,

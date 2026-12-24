@@ -109,6 +109,19 @@ class PublicSubmissionContext:
     evidence_expectation: str
 
 
+@dataclass(frozen=True)
+class LocatedEvidenceFile:
+    """Server-side file location. The storage key never leaves this process."""
+
+    file_id: UUID
+    storage_key: str
+    original_filename: str
+    media_type: str
+    checksum_sha256: str
+    scan_status: str
+    content: bytes
+
+
 class SubmissionRepository:
     """Store link hashes and append public evidence for one requirement."""
 
@@ -396,6 +409,124 @@ class SubmissionRepository:
         if row is None:
             return "missing"
         return "unscanned"
+
+    def read_authorized_file(
+        self,
+        *,
+        organization_id: UUID,
+        user_id: UUID,
+        workflow_id: UUID,
+        requirement_id: UUID,
+        evidence_id: UUID,
+    ) -> LocatedEvidenceFile | None:
+        """Return file bytes after the tenant and workflow ownership check.
+
+        PostgreSQL does not grant the application role SELECT on storage_key.
+        The security-definer locator returns the key only for an active member
+        of the current organization. The key is used here and is not returned
+        to the API.
+        """
+
+        if self._storage is None:
+            raise PersistenceError("evidence file storage is not configured")
+        located = self._locate_file(
+            organization_id=organization_id,
+            user_id=user_id,
+            workflow_id=workflow_id,
+            requirement_id=requirement_id,
+            evidence_id=evidence_id,
+        )
+        if located is None:
+            return None
+        content = self._storage.get(located.storage_key)
+        return LocatedEvidenceFile(
+            file_id=located.file_id,
+            storage_key=located.storage_key,
+            original_filename=located.original_filename,
+            media_type=located.media_type,
+            checksum_sha256=located.checksum_sha256,
+            scan_status=located.scan_status,
+            content=content,
+        )
+
+    def _locate_file(
+        self,
+        *,
+        organization_id: UUID,
+        user_id: UUID,
+        workflow_id: UUID,
+        requirement_id: UUID,
+        evidence_id: UUID,
+    ) -> LocatedEvidenceFile | None:
+        try:
+            with tenant_session(
+                self._session_factory,
+                write=False,
+                user_id=user_id,
+                organization_id=organization_id,
+            ) as session:
+                if session.get_bind().dialect.name == "postgresql":
+                    row = session.execute(
+                        text(
+                            "SELECT file_id, storage_key, original_filename, "
+                            "media_type, checksum_sha256, scan_status "
+                            "FROM locate_member_evidence_file("
+                            ":workflow_id, :requirement_id, :evidence_id)"
+                        ),
+                        {
+                            "workflow_id": workflow_id,
+                            "requirement_id": requirement_id,
+                            "evidence_id": evidence_id,
+                        },
+                    ).one_or_none()
+                    if row is None:
+                        return None
+                    return LocatedEvidenceFile(
+                        file_id=row.file_id,
+                        storage_key=require_storage_key(row.storage_key),
+                        original_filename=row.original_filename,
+                        media_type=row.media_type,
+                        checksum_sha256=row.checksum_sha256,
+                        scan_status=row.scan_status,
+                        content=b"",
+                    )
+                record = session.execute(
+                    select(EvidenceFileRecord)
+                    .join(
+                        EvidenceRecord,
+                        EvidenceRecord.id == EvidenceFileRecord.evidence_id,
+                    )
+                    .join(
+                        RequirementRecord,
+                        RequirementRecord.id == EvidenceRecord.requirement_id,
+                    )
+                    .join(
+                        WorkflowRecord,
+                        WorkflowRecord.id == RequirementRecord.workflow_id,
+                    )
+                    .where(
+                        EvidenceFileRecord.evidence_id == evidence_id,
+                        EvidenceFileRecord.organization_id == organization_id,
+                        EvidenceRecord.requirement_id == requirement_id,
+                        RequirementRecord.workflow_id == workflow_id,
+                        WorkflowRecord.organization_id == organization_id,
+                    )
+                ).scalar_one_or_none()
+                if record is None:
+                    return None
+                return LocatedEvidenceFile(
+                    file_id=record.id,
+                    storage_key=require_storage_key(record.storage_key),
+                    original_filename=record.original_filename,
+                    media_type=record.media_type,
+                    checksum_sha256=record.checksum_sha256,
+                    scan_status=record.scan_status,
+                    content=b"",
+                )
+        except PersistenceError:
+            raise
+        except SQLAlchemyError as exc:
+            raise_persistence_failure("evidence file could not be located", exc)
 
     def cleanup_unreferenced_objects(
         self,

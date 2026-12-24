@@ -1796,6 +1796,7 @@ def _assert_function_boundary(connection) -> None:
         "submit_public_evidence_with_file(p_token text, p_description text, p_reference text, p_submitter_name text, p_evidence_id uuid, p_storage_key text, p_filename text, p_media_type text, p_byte_size integer, p_checksum text)",
         "record_evidence_storage_failure(p_token text, p_storage_key text)",
         "release_evidence_object_reservation(p_token text, p_storage_key text)",
+        "locate_member_evidence_file(p_workflow_id uuid, p_requirement_id uuid, p_evidence_id uuid)",
     }
     for signature in (
         "public_submission_context(text)",
